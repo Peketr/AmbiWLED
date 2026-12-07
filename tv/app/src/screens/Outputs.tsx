@@ -40,6 +40,7 @@ type Where = 'esp' | 'hdr' | 'blink';
 const OK_HINT: Record<string, string> = {
   'run-setup': 'Run setup', 'esp-switch': 'On / off', 'hdr-switch': 'On / off',
   'esp-blink': 'Blink', 'esp-search': 'Search', 'hdr-test': 'Test', 'wled-host': 'Edit', 'wled-seg': 'On / off', 'esp-ctrl': 'Use this one', 'esp-found': 'Use this one',
+  'wled-tv-off': 'Change', 'wled-tv-blank': 'Change',
 };
 
 export function Outputs(p: ScreenProps) {
@@ -102,13 +103,21 @@ export function Outputs(p: ScreenProps) {
     ]);
     grid.push([{ id: 'wled-host', col: 0, nav: { right: 'hdr-port' } }]);
     grid.push([{ id: 'wled-seg', col: 0, nav: { right: 'hdr-priority' } }]);
+    grid.push([
+      { id: 'wled-tv-off', col: 0, nav: { right: 'hdr-port' } },
+      { id: 'hdr-port', col: 2, nav: { left: 'wled-tv-off' } },
+    ]);
+    grid.push([
+      { id: 'wled-tv-blank', col: 0, nav: { right: 'hdr-priority' } },
+      { id: 'hdr-priority', col: 2, nav: { left: 'wled-tv-blank' } },
+    ]);
+    grid.push([{ id: 'hdr-test', col: 2, nav: { left: 'wled-tv-blank' } }]);
   } else {
     grid.push([{ id: 'hdr-host', col: 2, nav: { left: 'esp-switch' } }]);
+    grid.push([{ id: 'hdr-port', col: 2, nav: { left: 'esp-switch' } }]);
+    grid.push([{ id: 'hdr-priority', col: 2, nav: { left: 'esp-switch' } }]);
+    grid.push([{ id: 'hdr-test', col: 2, nav: { left: 'esp-switch' } }]);
   }
-  const back = espOn ? 'wled-host' : 'esp-switch';
-  grid.push([{ id: 'hdr-port', col: 2, nav: { left: back } }]);
-  grid.push([{ id: 'hdr-priority', col: 2, nav: { left: espOn ? 'wled-seg' : back } }]);
-  grid.push([{ id: 'hdr-test', col: 2, nav: { left: back } }]);
   const ids = grid.flat().map((it) => it.id);
   const current = ids.includes(focus) ? focus : 'esp-switch';
   useEffect(() => { if (current !== focus) setFocus(current); }, [current]);
@@ -220,6 +229,13 @@ export function Outputs(p: ScreenProps) {
     }
   };
 
+  const toggleWledPolicy = (key: 'onTvOff' | 'onTvBlank', label: string) => {
+    if (!outputs) return;
+    const current = outputs.esp32[key] ?? (key === 'onTvOff' ? 'restore' : 'off');
+    const next = current === 'off' ? 'restore' : 'off';
+    apply('esp', label, outputsWith(outputs, { esp32: { ...outputs.esp32, [key]: next } }));
+  };
+
   // OK on a found controller: drive that one from now on (its address is saved as wled_host).
   const useController = async (host: string, where = 'esp-ctrl') => {
     if (host === wledHost) { setFeedback({ id: where, text: 'Already in use' }); return; }
@@ -243,6 +259,8 @@ export function Outputs(p: ScreenProps) {
     else if (id === 'esp-search') search();
     else if (id === 'hdr-test') test();
     else if (id === 'wled-seg') toggleFirstSeg();
+    else if (id === 'wled-tv-off') toggleWledPolicy('onTvOff', id);
+    else if (id === 'wled-tv-blank') toggleWledPolicy('onTvBlank', id);
     else if (id === 'wled-host') setWledEdit({ value: wledHost ?? '', before: wledHost ?? '' });
     else if (id.startsWith('hdr-')) startEdit(id.slice(4) as FieldId);
   };
@@ -275,6 +293,8 @@ export function Outputs(p: ScreenProps) {
 
   const conn = connectionLine(link, lastReplyAt, watching);
   const testLabel = busy === 'hdr-test' ? 'Applying…' : !hdrOn ? 'Turn on and test' : dirty ? 'Apply and test' : 'Test connection';
+  const tvOffAction = outputs?.esp32.onTvOff ?? 'restore';
+  const tvBlankAction = outputs?.esp32.onTvBlank ?? 'off';
 
   return (
     <main class="main outputs">
@@ -348,6 +368,20 @@ export function Outputs(p: ScreenProps) {
                   <span class="out-card-sub">TV on / off switches only segment 0, not the whole controller</span>
                 </div>
                 <Switch on={!!firstSeg} accent />
+              </div>
+              <div class={`out-option${f('wled-tv-off') ? ' focused' : ''}`} role="switch" aria-checked={tvOffAction === 'off'} aria-labelledby="out-wled-tv-off">
+                <div class="out-card-titles">
+                  <span id="out-wled-tv-off" class="out-option-title">When TV turns off</span>
+                  <span class="out-card-sub">{tvOffAction === 'off' ? 'Turn off WLED' : 'Restore previous state'}</span>
+                </div>
+                <Switch on={tvOffAction === 'off'} accent />
+              </div>
+              <div class={`out-option${f('wled-tv-blank') ? ' focused' : ''}`} role="switch" aria-checked={tvBlankAction === 'off'} aria-labelledby="out-wled-tv-blank">
+                <div class="out-card-titles">
+                  <span id="out-wled-tv-blank" class="out-option-title">When TV goes blank</span>
+                  <span class="out-card-sub">{tvBlankAction === 'off' ? 'Turn off WLED' : 'Restore previous state'}</span>
+                </div>
+                <Switch on={tvBlankAction === 'off'} accent />
               </div>
             </>
           ) : (

@@ -1,4 +1,4 @@
 {
-  "esp32": { "enabled": false },
+  "esp32": { "enabled": false, "onTvOff": "restore", "onTvBlank": "off" },
   "hyperhdr": { "enabled": true, "host": "hyperhdr.local", "port": 19401 }
 }

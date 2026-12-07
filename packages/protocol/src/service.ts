@@ -6,7 +6,7 @@
 //     .requestRemoteMessagePort(constants.tvApp.serviceAppId, constants.messagePort.servicePort)
 //     .sendMessage(buildStatusRequest(), local)
 import { constants } from './generated/constants.ts'
-import { CaptureDelaySourceValues, CaptureFailureValues, CaptureStateValues, OutputsSourceValues, ServiceCommandValues } from './generated/types.ts'
+import { CaptureDelaySourceValues, CaptureFailureValues, CaptureStateValues, OutputsSourceValues, ServiceCommandValues, WledPowerActionValues } from './generated/types.ts'
 import type { ServiceCaptureSettings, ServiceCommand, ServiceCommandResult, ServiceOutputs, ServiceStatus } from './generated/types.ts'
 
 /** One entry of a MessagePort message, as tizen.messageport sends and delivers it. */
@@ -68,7 +68,7 @@ export function buildCommandRequest(command: ServiceCommand, options: CommandReq
 
 /**
  * {request: "command", command: "set-outputs", outputs: "<JSON>", id?} — turns the outputs on or
- * off and sets the HyperHDR target, live, and saves it on the TV. Only the keys of
+ * off, configures WLED power behavior and sets the HyperHDR target, live, and saves it on the TV. Only the keys of
  * ServiceOutputs are sent (extra properties of the object are left out). The service checks
  * the values (e.g. a host while HyperHDR is enabled) and answers ok: false if one is invalid;
  * this throws TypeError only for what isn't ServiceOutputs at all.
@@ -76,6 +76,10 @@ export function buildCommandRequest(command: ServiceCommand, options: CommandReq
 export function buildSetOutputsRequest(outputs: ServiceOutputs, options: CommandRequestOptions = {}): MessagePortDataItem[] {
   const { esp32, hyperhdr } = outputs ?? ({} as Partial<ServiceOutputs>)
   if (typeof esp32?.enabled !== 'boolean') throw new TypeError('outputs.esp32.enabled must be a boolean')
+  const onTvOff = esp32.onTvOff ?? 'restore'
+  const onTvBlank = esp32.onTvBlank ?? 'off'
+  if (!(WledPowerActionValues as readonly string[]).includes(onTvOff)) throw new TypeError('outputs.esp32.onTvOff must be "restore" or "off"')
+  if (!(WledPowerActionValues as readonly string[]).includes(onTvBlank)) throw new TypeError('outputs.esp32.onTvBlank must be "restore" or "off"')
   if (typeof hyperhdr?.enabled !== 'boolean') throw new TypeError('outputs.hyperhdr.enabled must be a boolean')
   if (typeof hyperhdr.host !== 'string') throw new TypeError('outputs.hyperhdr.host must be a string')
   if (typeof hyperhdr.port !== 'number') throw new TypeError('outputs.hyperhdr.port must be a number')
@@ -83,7 +87,7 @@ export function buildSetOutputsRequest(outputs: ServiceOutputs, options: Command
     throw new TypeError('outputs.hyperhdr.priority must be a number')
   }
   const payload: ServiceOutputs = {
-    esp32: { enabled: esp32.enabled },
+    esp32: { enabled: esp32.enabled, onTvOff, onTvBlank },
     hyperhdr: {
       enabled: hyperhdr.enabled,
       host: hyperhdr.host,
@@ -193,7 +197,10 @@ function checkServiceStatus(s: Json): ServiceStatus {
 
   const o = object(s.outputs, 'status.outputs')
   expect(oneOf(o.source, OutputsSourceValues), 'status.outputs.source')
-  expect(typeof object(o.esp32, 'status.outputs.esp32').enabled === 'boolean', 'status.outputs.esp32.enabled')
+  const oe = object(o.esp32, 'status.outputs.esp32')
+  expect(typeof oe.enabled === 'boolean', 'status.outputs.esp32.enabled')
+  if (oe.onTvOff !== undefined) expect(oneOf(oe.onTvOff, WledPowerActionValues), 'status.outputs.esp32.onTvOff')
+  if (oe.onTvBlank !== undefined) expect(oneOf(oe.onTvBlank, WledPowerActionValues), 'status.outputs.esp32.onTvBlank')
   const oh = object(o.hyperhdr, 'status.outputs.hyperhdr')
   expect(typeof oh.enabled === 'boolean' && typeof oh.host === 'string', 'status.outputs.hyperhdr')
   expect(typeof oh.port === 'number' && typeof oh.priority === 'number', 'status.outputs.hyperhdr port / priority')

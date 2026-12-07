@@ -202,7 +202,8 @@ namespace Service
         private static void ConfigTests()
         {
             var d = OutputConfig.Parse("{}");
-            Check(d.Esp32Enabled && !d.HyperHdr.Enabled && d.Warnings.Count == 0, "empty config = ESP32 only, no warnings");
+            Check(d.Esp32Enabled && d.OnTvOff == WledPowerAction.Restore && d.OnTvBlank == WledPowerAction.Off
+                  && !d.HyperHdr.Enabled && d.Warnings.Count == 0, "empty config = ESP32 only and default WLED power actions");
 
             var shipped = OutputConfig.Load(Path.Combine(AppContext.BaseDirectory, "../../../../../../tv/service/res/ambilight.json"));
             Check(shipped.Esp32Enabled && !shipped.HyperHdr.Enabled && shipped.Warnings.Count == 0, "shipped res/ambilight.json parses cleanly (comments allowed)");
@@ -219,8 +220,9 @@ namespace Service
             var badJson = OutputConfig.Parse("{ not json");
             Check(badJson.Esp32Enabled && !badJson.HyperHdr.Enabled && badJson.Warnings.Count == 1, "invalid JSON → defaults with a warning");
 
-            var off = OutputConfig.Parse(@"{ ""esp32"": { ""enabled"": false } }");
-            Check(!off.Esp32Enabled, "esp32.enabled=false is honoured");
+            var off = OutputConfig.Parse(@"{ ""esp32"": { ""enabled"": false, ""onTvOff"": ""off"", ""onTvBlank"": ""restore"" } }");
+            Check(!off.Esp32Enabled && off.OnTvOff == WledPowerAction.Off && off.OnTvBlank == WledPowerAction.Restore,
+                "WLED power actions are parsed from package config");
 
             var notObject = OutputConfig.Parse(@"{ ""esp32"": false }");
             Check(notObject.Esp32Enabled && notObject.Warnings.Exists(w => w.Contains("esp32 must be an object")), "\"esp32\": false (not an object) → warning, ESP32 left on");
@@ -235,17 +237,19 @@ namespace Service
         private static string RepoPath(string relative) =>
             Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../..", relative));
 
-        private const string OutputsBoth = @"{ ""esp32"": { ""enabled"": true }, ""hyperhdr"": { ""enabled"": true, ""host"": "" 192.168.1.50 "", ""port"": 19400, ""priority"": 100 } }";
+        private const string OutputsBoth = @"{ ""esp32"": { ""enabled"": true, ""onTvOff"": ""restore"", ""onTvBlank"": ""off"" }, ""hyperhdr"": { ""enabled"": true, ""host"": "" 192.168.1.50 "", ""port"": 19400, ""priority"": 100 } }";
 
         private static void CommandConfigTests()
         {
             string error = OutputConfig.ParseCommand(OutputsBoth, null, out var cfg);
             Check(error == null && cfg.Esp32Enabled && cfg.HyperHdr.Enabled && cfg.HyperHdr.Host == "192.168.1.50"
-                  && cfg.HyperHdr.Priority == 100 && cfg.Source == OutputSource.Saved && cfg.Warnings.Count == 0,
-                "set-outputs: valid outputs are taken, host trimmed, source saved");
+                  && cfg.HyperHdr.Priority == 100 && cfg.OnTvOff == WledPowerAction.Restore && cfg.OnTvBlank == WledPowerAction.Off
+                  && cfg.Source == OutputSource.Saved && cfg.Warnings.Count == 0,
+                "set-outputs: valid outputs and WLED power actions are taken");
 
             error = OutputConfig.ParseCommand(@"{ ""esp32"": { ""enabled"": false }, ""hyperhdr"": { ""enabled"": false, ""host"": """", ""port"": 19400 } }", null, out cfg);
-            Check(error == null && !cfg.Esp32Enabled && !cfg.HyperHdr.Enabled && cfg.HyperHdr.Priority == 150,
+            Check(error == null && !cfg.Esp32Enabled && !cfg.HyperHdr.Enabled && cfg.HyperHdr.Priority == 150
+                  && cfg.OnTvOff == WledPowerAction.Restore && cfg.OnTvBlank == WledPowerAction.Off,
                 "set-outputs: both off, empty host allowed while disabled, priority defaults to 150");
 
             var custom = OutputConfig.Parse(@"{ ""hyperhdr"": { ""imageWidth"": 32, ""imageHeight"": 18 } }").HyperHdr;
@@ -260,6 +264,7 @@ namespace Service
                 (@"{ ""esp32"": true, ""hyperhdr"": { ""enabled"": false, ""host"": """", ""port"": 1 } }", "esp32 must be an object", "a section that isn't an object"),
                 (@"{ ""esp32"": {}, ""hyperhdr"": { ""enabled"": false, ""host"": """", ""port"": 1 } }", "esp32.enabled is missing", "a missing enabled"),
                 (@"{ ""esp32"": { ""enabled"": 1 }, ""hyperhdr"": { ""enabled"": false, ""host"": """", ""port"": 1 } }", "esp32.enabled must be true or false", "a non-boolean enabled"),
+                (@"{ ""esp32"": { ""enabled"": true, ""onTvOff"": ""keep"" }, ""hyperhdr"": { ""enabled"": false, ""host"": """", ""port"": 1 } }", "esp32.onTvOff must be", "an unknown TV-off policy"),
                 (@"{ ""esp32"": { ""enabled"": true }, ""hyperhdr"": { ""enabled"": true, ""host"": ""  "", ""port"": 19400 } }", "host is required", "enabled HyperHDR without a host"),
                 (@"{ ""esp32"": { ""enabled"": true }, ""hyperhdr"": { ""enabled"": false, ""port"": 19400 } }", "hyperhdr.host is missing", "a missing host"),
                 (@"{ ""esp32"": { ""enabled"": true }, ""hyperhdr"": { ""enabled"": false, ""host"": 5, ""port"": 19400 } }", "hyperhdr.host must be a string", "a non-string host"),
@@ -318,12 +323,17 @@ namespace Service
             OutputConfig.ParseCommand(OutputsBoth, custom, out var set);
             set.Save(saved);   // creates the data directory
             Check(!File.Exists(saved + ".tmp"), "saving leaves no temp file behind");
+            var savedJson = JsonDocument.Parse(File.ReadAllText(saved)).RootElement;
+            var esp32Keys = new List<string>();
+            foreach (var p in savedJson.GetProperty("esp32").EnumerateObject()) esp32Keys.Add(p.Name);
+            Check(string.Join(",", esp32Keys) == "enabled,onTvOff,onTvBlank", "saved outputs include both WLED power actions");
             var savedKeys = new List<string>();
-            foreach (var p in JsonDocument.Parse(File.ReadAllText(saved)).RootElement.GetProperty("hyperhdr").EnumerateObject()) savedKeys.Add(p.Name);
-            Check(string.Join(",", savedKeys) == "enabled,host,port,priority", "the saved file holds only the set-outputs keys (no image size)");
+            foreach (var p in savedJson.GetProperty("hyperhdr").EnumerateObject()) savedKeys.Add(p.Name);
+            Check(string.Join(",", savedKeys) == "enabled,host,port,priority", "saved outputs do not include the package-only image size");
             cfg = OutputConfig.LoadEffective(package, saved);
             Check(cfg.Source == OutputSource.Saved && cfg.Esp32Enabled && cfg.HyperHdr.Enabled && cfg.HyperHdr.Host == "192.168.1.50"
-                  && cfg.HyperHdr.Port == 19400 && cfg.HyperHdr.Priority == 100 && cfg.Warnings.Count == 0,
+                  && cfg.HyperHdr.Port == 19400 && cfg.HyperHdr.Priority == 100
+                  && cfg.OnTvOff == WledPowerAction.Restore && cfg.OnTvBlank == WledPowerAction.Off && cfg.Warnings.Count == 0,
                 "saved outputs win over res/ambilight.json at the next start");
             Check(cfg.HyperHdr.ImageWidth == 64 && cfg.HyperHdr.ImageHeight == 36,
                 "the image size comes from res/ambilight.json, not the size in effect when it was saved");
@@ -464,6 +474,8 @@ namespace Service
             Check(warnings.GetArrayLength() == 3 && warnings[0].GetString() == "hyperhdr.host must be a string", "config warnings are listed");
             var outputs = j.GetProperty("outputs");
             Check(outputs.GetProperty("source").GetString() == "package" && !outputs.GetProperty("esp32").GetProperty("enabled").GetBoolean()
+                  && outputs.GetProperty("esp32").GetProperty("onTvOff").GetString() == "restore"
+                  && outputs.GetProperty("esp32").GetProperty("onTvBlank").GetString() == "off"
                   && !outputs.GetProperty("hyperhdr").GetProperty("enabled").GetBoolean() && outputs.GetProperty("hyperhdr").GetProperty("port").GetInt32() == 19400,
                 "outputs echoes the settings in effect: an invalid HyperHDR section shows as disabled");
 
@@ -835,7 +847,7 @@ namespace Service
             OutputConfig.ParseCommand(OutputsBoth, package.HyperHdr, out var saved);
             var discovery = new Discovery(null);   // not started: no hosts
             using var finder = new WledFinder(quiet);   // not started: no controller
-            using var esp32 = new WledOutput(finder, new LightSettings(), quiet);   // not started
+            using var esp32 = new WledOutput(finder, new LightSettings(), WledPowerAction.Restore, WledPowerAction.Off, quiet);   // not started
             esp32.Offer(DistinctFrame());          // no controller: nothing is sent
 
             // ---- status

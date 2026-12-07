@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/exzos28/tizen-os-ambilight/main/protocol/schemas/service/capture.schema.json",
+  "$id": "https://raw.githubusercontent.com/Peketr/AmbiWLED/main/protocol/schemas/service/capture.schema.json",
   "title": "ServiceCaptureSettings",
   "description": "Capture settings the UI can change: the JSON carried as a string in the `capture` value of the `set-capture` command (see command-request.schema.json), and the file the service saves it to. The service rejects anything invalid (ok: false); otherwise it applies the settings to the running capture right away (a pause stays a pause) and keeps them for the next start.",
   "type": "object",

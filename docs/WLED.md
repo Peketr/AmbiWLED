@@ -30,6 +30,9 @@ flowchart LR
 - **Outputs → Only use first WLED segment**: off by default. On, the TV switches only segment 0
   on and off (`{"seg":[{"id":0,"on":…}]}`; on also switches the controller on) instead of the whole
   controller. The colors sent are the same either way.
+- **Outputs → When TV turns off / When TV goes blank**: independently choose **Restore previous
+  state** or **Turn off WLED**. Defaults: restore when the TV enters standby; turn off when the
+  output stays dark.
 - **Strip layout**: LEDs per side, where the strip starts and its direction. The preview lights each
   side in its own color with LED 0 white, as before.
 - **Home / Picture**: power, brightness, mode (picture or static color), style and color
@@ -39,9 +42,14 @@ flowchart LR
 
 - Frames are processed at the capture rate (~7 fps) and the LEDs are smoothed at 50 Hz, so fades
   stay smooth. A DDP frame is sent whenever the output changes, and at least once a second.
-- When the lighting is off, or capture stops (TV standby, paused) and the strip has faded to black,
-  the TV switches WLED off over its JSON API. Otherwise WLED would fall back to its own effect after
-  its realtime timeout. It switches WLED on again before streaming.
+- The service polls the TV's local `http://<TV-IP>:8001/api/v2/` endpoint and reads
+  `device.PowerState`. A confirmed `on` allows the configured **TV Blank** action after the output
+  has stayed dark for 1.5 s. A confirmed `standby` applies the configured **TV Off** action instead,
+  even if capture stopping also makes the output dark. If the endpoint is unavailable or its state
+  is stale, Blank is not inferred from darkness alone; the error is reported in service status.
+- Restore uses the controller and segment-0 power states captured before AmbiWLED first changed
+  them. Service termination is not treated as a TV-off signal. The TV can suspend service execution
+  around standby, so confirm the timing on the target TV.
 - The service status keeps the `esp32` key for the controller output (now `"kind": "wled"`), so
   older tooling still reads it.
 
@@ -49,7 +57,7 @@ flowchart LR
 
 | File | What |
 |------|------|
-| `tv/service/WledOutput.cs` | Output thread: pipeline per LED, identify blink, layout preview, DDP, on/off |
+| `tv/service/WledOutput.cs` | Output thread: pipeline per LED, identify blink, layout preview, DDP, and configured blank/off power actions |
 | `tv/service/LedPipeline.cs` | Port of the firmware's `StripLayout.h` and `ColorPipeline.h` |
 | `tv/service/LightSettings.cs` | The settings, saved on the TV, in the ESP32 API's JSON names |
 | `tv/service/ControllerApi.cs` | The launcher's settings requests over the message port |

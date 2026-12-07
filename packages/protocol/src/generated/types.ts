@@ -867,7 +867,27 @@ export interface ServiceOutputs {
 export interface Esp32OutputSettings {
   /** Stream to the discovered controllers. */
   enabled: boolean
+  /**
+   * Action when the TV service terminates: restore WLED's state from before AmbiWLED took control,
+   * or turn it off.
+   *
+   * @default "restore"
+   */
+  onTvOff?: WledPowerAction
+  /**
+   * Action when the LED output has stayed dark: restore WLED's state from before AmbiWLED took
+   * control, or turn it off.
+   *
+   * @default "off"
+   */
+  onTvBlank?: WledPowerAction
 }
+
+/** `restore`: return WLED to its state before AmbiWLED took control. `off`: switch WLED off. */
+export type WledPowerAction = 'restore' | 'off'
+
+/** Every WledPowerAction, in schema order. */
+export const WledPowerActionValues = ['restore', 'off'] as const
 
 /** TCP output to a HyperHDR server's FlatBuffers input. */
 export interface HyperHdrOutputSettings {

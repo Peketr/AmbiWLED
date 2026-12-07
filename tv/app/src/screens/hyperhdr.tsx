@@ -39,9 +39,13 @@ export function settingsOf(d: HyperHdrDraft, enabled: boolean): HyperHdrOutputSe
 
 /** The outputs in effect with one part replaced, as set-outputs takes them. */
 export const outputsWith = (o: OutputsStatus, change: Partial<ServiceOutputs>): ServiceOutputs => ({
-  esp32: { enabled: o.esp32.enabled },
-  hyperhdr: { ...o.hyperhdr },
-  ...change,
+  esp32: {
+    enabled: o.esp32.enabled,
+    onTvOff: o.esp32.onTvOff ?? 'restore',
+    onTvBlank: o.esp32.onTvBlank ?? 'off',
+    ...change.esp32,
+  },
+  hyperhdr: { ...o.hyperhdr, ...change.hyperhdr },
 });
 
 // ---------------------------------------------------------------- input

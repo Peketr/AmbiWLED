@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -22,9 +24,8 @@ namespace Service
     //
     // Threads: Offer() (capture thread) drops the newest frame in a mailbox; the "Wled" thread
     // runs the pipeline every TickMs, sends a DDP frame when the output changed (and at least
-    // every KeepAliveMs, so WLED stays in realtime mode), and switches WLED on and off over its
-    // JSON API (POST /json/state) when the lighting goes dark: with nothing streamed, WLED would
-    // fall back to its own effect after its realtime timeout. Settings, identify and preview
+    // every KeepAliveMs, so WLED stays in realtime mode), and applies configured WLED power
+    // actions when the output stays dark or the TV enters standby. Settings, identify and preview
     // come from the main thread through volatile fields.
     sealed class WledOutput : IDisposable
     {
@@ -37,6 +38,8 @@ namespace Service
         public const int PreviewMs = 10_000;
         private const int DdpMaxDataBytes = 1440;    // 480 RGB pixels per packet
         private const int DarkSettledMs = 1500;      // fully dark this long: switch WLED off
+        private const int TvPowerPollMs = 1000;
+        private const int TvPowerStateMaxAgeMs = 3000;
 
         private readonly WledFinder _finder;
         private readonly Action<string, string> _log;
@@ -47,6 +50,8 @@ namespace Service
         private readonly Stopwatch _clock = Stopwatch.StartNew();
 
         private volatile LightSettings _settings;
+        private volatile WledPowerAction _onTvOff;
+        private volatile WledPowerAction _onTvBlank;
         private EdgeFrame _mailbox;                  // Interlocked.Exchange
         private long _identifyUntil;                 // _clock ms; 0 = none
         private long _identifyStart;
@@ -67,10 +72,24 @@ namespace Service
         private long _lastSendAt = -KeepAliveMs;
         private long _lastTick;
         private long _darkSince = -1;
-        private bool? _wledOn;                       // what we last told WLED; null = unknown
+        private volatile bool _darkActionDone;
+        private bool _lastFirstSegment;
+        private bool _havePowerScope;
+        private volatile int _wledOn = -1;           // 0 = off, 1 = on, -1 = unknown
+        private volatile string _powerStateHost;
+        private volatile WledPowerState _previousPowerState;
+        private int _powerStateReadInProgress;
+        private long _nextPowerStateRead;
+        private volatile int _tvPowerState = (int)TvPowerStatus.Unknown;
+        private long _tvPowerStateAt = -1;
+        private volatile string _tvPowerError;
+        private int _tvPowerReadInProgress;
+        private long _nextTvPowerRead;
+        private long _nextTvPowerErrorLog;
+        private volatile bool _tvOffActionDone;
         private LightSettings _lutFor;
         private P.OutputLut _lut;
-        private string _sentTo;
+        private volatile string _sentTo;
 
         // Status / metrics.
         private long _framesIn;
@@ -80,10 +99,12 @@ namespace Service
         private long _lastFrameInAt = -1;
         private volatile int _configRev = new Random().Next(1, int.MaxValue / 2);
 
-        public WledOutput(WledFinder finder, LightSettings settings, Action<string, string> log)
+        public WledOutput(WledFinder finder, LightSettings settings, WledPowerAction onTvOff, WledPowerAction onTvBlank, Action<string, string> log)
         {
             _finder = finder;
             _settings = settings;
+            _onTvOff = onTvOff;
+            _onTvBlank = onTvBlank;
             _log = log;
             _thread = new Thread(Loop) { IsBackground = true, Name = "Wled" };
         }
@@ -98,6 +119,12 @@ namespace Service
         {
             _settings = s;
             Interlocked.Increment(ref _configRev);
+        }
+
+        public void SetPowerActions(WledPowerAction onTvOff, WledPowerAction onTvBlank)
+        {
+            _onTvOff = onTvOff;
+            _onTvBlank = onTvBlank;
         }
 
         public void Identify()
@@ -217,24 +244,270 @@ namespace Service
                 }
             }
 
+            ReadTvPowerState(now);
             if (host == null) return;
-            if (host != _sentTo) { _sentTo = host; _wledOn = null; _sent = Array.Empty<byte>(); }
+            if (host != _sentTo)
+            {
+                _sentTo = host;
+                _wledOn = -1;
+                _sent = Array.Empty<byte>();
+                _powerStateHost = null;
+                _previousPowerState = null;
+                _nextPowerStateRead = 0;
+                _darkActionDone = false;
+                _tvOffActionDone = false;
+                _havePowerScope = false;
+            }
+            ReadPreviousPowerState(host, now);
+            if (!_havePowerScope || _lastFirstSegment != s.WledFirstSegment)
+            {
+                if (_havePowerScope)
+                {
+                    _wledOn = -1;
+                    _tvOffActionDone = false;
+                }
+                _lastFirstSegment = s.WledFirstSegment;
+                _havePowerScope = true;
+            }
 
             // The setting only changes what is switched on and off: the controller or segment 0.
             bool firstSeg = s.WledFirstSegment;
+            int tvPowerState = CurrentTvPowerState(now);
+            if (tvPowerState == (int)TvPowerStatus.Standby)
+            {
+                _darkSince = -1;
+                _darkActionDone = false;
+                if (!_tvOffActionDone)
+                    _tvOffActionDone = ApplyPowerAction(host, _onTvOff, firstSeg);
+                return;
+            }
 
-            // Dark long enough: WLED off, so it doesn't fall back to its own effect. Anything
-            // to show: WLED on, then stream.
+            _tvOffActionDone = false;
+            // Only a confirmed-awake TV can trigger Blank. Unknown/stale power state must not
+            // turn a standby transition into a blank action.
             if (dark)
             {
+                if (tvPowerState != (int)TvPowerStatus.On)
+                {
+                    _darkSince = -1;
+                    _darkActionDone = false;
+                    Send(host, n, now);
+                    return;
+                }
                 if (_darkSince < 0) _darkSince = now;
-                if (now - _darkSince < DarkSettledMs) Send(host, n, now);
-                else if (_wledOn != false) { Send(host, n, now, force: true); SetWledOn(host, false, firstSeg); }
+                long onConfirmedAt = Interlocked.Read(ref _tvPowerStateAt);
+                if (onConfirmedAt < _darkSince || now - _darkSince < DarkSettledMs) Send(host, n, now);
+                else
+                {
+                    if (!_darkActionDone)
+                    {
+                        Send(host, n, now, force: true);
+                        _darkActionDone = ApplyPowerAction(host, _onTvBlank, firstSeg);
+                    }
+                }
                 return;
             }
             _darkSince = -1;
-            if (_wledOn != true) SetWledOn(host, true, firstSeg);
+            _darkActionDone = false;
+            if (_previousPowerState == null)
+            {
+                Send(host, n, now);
+                return;
+            }
+            if (_wledOn != 1) SetWledOn(host, true, firstSeg);
             Send(host, n, now);
+        }
+
+        private int CurrentTvPowerState(long now)
+        {
+            long updatedAt = Interlocked.Read(ref _tvPowerStateAt);
+            if (updatedAt < 0 || now - updatedAt > TvPowerStateMaxAgeMs)
+                return (int)TvPowerStatus.Unknown;
+            return _tvPowerState;
+        }
+
+        private void ReadTvPowerState(long now)
+        {
+            if (now < _nextTvPowerRead || Interlocked.CompareExchange(ref _tvPowerReadInProgress, 1, 0) != 0)
+                return;
+            _nextTvPowerRead = now + TvPowerPollMs;
+            Task.Run(async () =>
+            {
+                try
+                {
+                    var result = await FetchTvPowerState(_stop.Token).ConfigureAwait(false);
+                    if (result.State == TvPowerStatus.Unknown)
+                    {
+                        _tvPowerError = result.Error ?? "TV power state is unavailable";
+                        long errorAt = _clock.ElapsedMilliseconds;
+                        if (errorAt >= _nextTvPowerErrorLog)
+                        {
+                            _nextTvPowerErrorLog = errorAt + 30_000;
+                            _log("TvPowerStateError", _tvPowerError);
+                        }
+                        return;
+                    }
+
+                    int previous = _tvPowerState;
+                    _tvPowerState = (int)result.State;
+                    Interlocked.Exchange(ref _tvPowerStateAt, _clock.ElapsedMilliseconds);
+                    _tvPowerError = null;
+                    if (previous != (int)result.State)
+                        _log("TvPowerState", $"{result.Host}: {result.State.ToString().ToLowerInvariant()}");
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    _tvPowerError = $"TV power state read failed: {ex.Message}";
+                    long errorAt = _clock.ElapsedMilliseconds;
+                    if (errorAt >= _nextTvPowerErrorLog)
+                    {
+                        _nextTvPowerErrorLog = errorAt + 30_000;
+                        _log("TvPowerStateError", _tvPowerError);
+                    }
+                }
+                finally { Interlocked.Exchange(ref _tvPowerReadInProgress, 0); }
+            });
+        }
+
+        private async Task<TvPowerReadResult> FetchTvPowerState(CancellationToken token)
+        {
+            var hosts = TvPowerApiHosts();
+            using var queryStop = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var pending = new List<Task<TvPowerReadResult>>();
+            foreach (string host in hosts)
+                pending.Add(ReadTvPowerStateFromHost(host, queryStop.Token));
+
+            var errors = new List<string>();
+            while (pending.Count > 0)
+            {
+                var completed = await Task.WhenAny(pending).ConfigureAwait(false);
+                pending.Remove(completed);
+                var result = await completed.ConfigureAwait(false);
+                if (result.State != TvPowerStatus.Unknown)
+                {
+                    queryStop.Cancel();
+                    return result;
+                }
+                if (!string.IsNullOrEmpty(result.Error)) errors.Add(result.Error);
+            }
+            return new TvPowerReadResult(TvPowerStatus.Unknown, null,
+                errors.Count == 0 ? "No TV network address is available" : string.Join("; ", errors));
+        }
+
+        private async Task<TvPowerReadResult> ReadTvPowerStateFromHost(string host, CancellationToken token)
+        {
+            try
+            {
+                using var response = await _http.GetAsync($"http://{host}:8001/api/v2/", token).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    return new TvPowerReadResult(TvPowerStatus.Unknown, host, $"HTTP {(int)response.StatusCode}");
+                string json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                return new TvPowerReadResult(ParseTvPowerStatus(json), host, null);
+            }
+            catch (OperationCanceledException) { return new TvPowerReadResult(TvPowerStatus.Unknown, host, null); }
+            catch (Exception ex) { return new TvPowerReadResult(TvPowerStatus.Unknown, host, ex.Message); }
+        }
+
+        private static string[] TvPowerApiHosts()
+        {
+            var hosts = new List<string>();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    continue;
+                foreach (var address in nic.GetIPProperties().UnicastAddresses)
+                {
+                    var ip = address.Address;
+                    if (ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip)) continue;
+                    var bytes = ip.GetAddressBytes();
+                    if (bytes[0] == 169 && bytes[1] == 254) continue;
+                    string host = ip.ToString();
+                    if (!hosts.Contains(host)) hosts.Add(host);
+                }
+            }
+            if (!hosts.Contains("127.0.0.1")) hosts.Add("127.0.0.1");
+            return hosts.ToArray();
+        }
+
+        public enum TvPowerStatus
+        {
+            Unknown = -1,
+            Standby = 0,
+            On = 1
+        }
+
+        private sealed class TvPowerReadResult
+        {
+            public readonly TvPowerStatus State;
+            public readonly string Host;
+            public readonly string Error;
+
+            public TvPowerReadResult(TvPowerStatus state, string host, string error)
+            {
+                State = state;
+                Host = host;
+                Error = error;
+            }
+        }
+
+        public static TvPowerStatus ParseTvPowerStatus(string json)
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("device", out var device) || device.ValueKind != JsonValueKind.Object
+                || !device.TryGetProperty("PowerState", out var powerState) || powerState.ValueKind != JsonValueKind.String)
+                throw new JsonException("TV API response must contain device.PowerState");
+
+            string value = powerState.GetString();
+            if (string.Equals(value, "on", StringComparison.OrdinalIgnoreCase)) return TvPowerStatus.On;
+            if (string.Equals(value, "standby", StringComparison.OrdinalIgnoreCase)) return TvPowerStatus.Standby;
+            throw new JsonException($"Unsupported TV PowerState: {value}");
+        }
+
+        private void ReadPreviousPowerState(string host, long now)
+        {
+            if (_powerStateHost == host || now < _nextPowerStateRead
+                || Interlocked.CompareExchange(ref _powerStateReadInProgress, 1, 0) != 0) return;
+            _nextPowerStateRead = now + KeepAliveMs * 5;
+            Task.Run(async () =>
+            {
+                try
+                {
+                    using var res = await _http.GetAsync($"http://{host}/json/state", _stop.Token).ConfigureAwait(false);
+                    if (!res.IsSuccessStatusCode) throw new HttpRequestException($"HTTP {(int)res.StatusCode}");
+                    string json = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    var state = ParsePowerState(json);
+                    if (host != _sentTo) return;
+                    _previousPowerState = state;
+                    _powerStateHost = host;
+                    _wledOn = (_settings.WledFirstSegment ? state.On && state.Segment0On : state.On) ? 1 : 0;
+                    _lastError = null;
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException))
+                {
+                    if (host == _sentTo)
+                    {
+                        _lastError = $"{host}: cannot read WLED power state: {ex.Message}";
+                        _log("WledPowerStateError", _lastError);
+                    }
+                }
+                finally { Interlocked.Exchange(ref _powerStateReadInProgress, 0); }
+            });
+        }
+
+        private bool ApplyPowerAction(string host, WledPowerAction action, bool firstSegment)
+        {
+            var previousState = _previousPowerState;
+            if (previousState == null) return false;
+            if (action == WledPowerAction.Off)
+            {
+                if (_wledOn != 0) SetWledOn(host, false, firstSegment);
+                return true;
+            }
+            SetWledState(host, previousState, firstSegment);
+            return true;
         }
 
         private void ApplyFrame(EdgeFrame frame, LightSettings s, long now)
@@ -408,16 +681,62 @@ namespace Service
             !firstSegment ? (on ? "{\"on\":true}" : "{\"on\":false}")
             : on ? "{\"on\":true,\"seg\":[{\"id\":0,\"on\":true}]}" : "{\"seg\":[{\"id\":0,\"on\":false}]}";
 
+        public sealed class WledPowerState
+        {
+            public readonly bool On;
+            public readonly bool Segment0On;
+            public WledPowerState(bool on, bool segment0On) { On = on; Segment0On = segment0On; }
+        }
+
+        public static WledPowerState ParsePowerState(string json)
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) throw new JsonException("WLED state must be an object");
+            if (!root.TryGetProperty("on", out var on) || on.ValueKind != JsonValueKind.True && on.ValueKind != JsonValueKind.False)
+                throw new JsonException("WLED state must contain boolean on");
+            if (!root.TryGetProperty("seg", out var segments) || segments.ValueKind != JsonValueKind.Array)
+                throw new JsonException("WLED state must contain boolean on and a segment array");
+
+            foreach (var segment in segments.EnumerateArray())
+            {
+                if (segment.ValueKind != JsonValueKind.Object
+                    || !segment.TryGetProperty("id", out var id) || !id.TryGetInt32(out int segmentId) || segmentId != 0)
+                    continue;
+                if (segment.TryGetProperty("on", out var segmentOn)
+                    && (segmentOn.ValueKind == JsonValueKind.True || segmentOn.ValueKind == JsonValueKind.False))
+                    return new WledPowerState(on.GetBoolean(), segmentOn.GetBoolean());
+                break;
+            }
+            throw new JsonException("WLED state does not contain segment 0 power");
+        }
+
+        public static string RestoreBody(WledPowerState state, bool firstSegment) =>
+            !firstSegment ? $"{{\"on\":{state.On.ToString().ToLowerInvariant()}}}"
+            : $"{{\"on\":{state.On.ToString().ToLowerInvariant()},\"seg\":[{{\"id\":0,\"on\":{state.Segment0On.ToString().ToLowerInvariant()}}}]}}";
+
+        private void SetWledState(string host, WledPowerState state, bool firstSegment)
+        {
+            bool on = firstSegment ? state.On && state.Segment0On : state.On;
+            _wledOn = on ? 1 : 0;
+            PostPowerBody(host, RestoreBody(state, firstSegment), on);
+        }
+
         // POST /json/state with PowerBody. Fire and forget; on failure the state is unknown, so it
         // is sent again on the next tick that needs it (rate limited by the keep-alive).
         private void SetWledOn(string host, bool on, bool firstSegment)
         {
-            _wledOn = on;
+            _wledOn = on ? 1 : 0;
+            PostPowerBody(host, PowerBody(on, firstSegment), on);
+        }
+
+        private void PostPowerBody(string host, string body, bool on)
+        {
             Task.Run(async () =>
             {
                 try
                 {
-                    using var content = new StringContent(PowerBody(on, firstSegment), Encoding.UTF8, "application/json");
+                    using var content = new StringContent(body, Encoding.UTF8, "application/json");
                     using var res = await _http.PostAsync($"http://{host}/json/state", content, _stop.Token).ConfigureAwait(false);
                     if (!res.IsSuccessStatusCode) throw new HttpRequestException($"HTTP {(int)res.StatusCode}");
                 }
@@ -425,7 +744,9 @@ namespace Service
                 {
                     _lastError = $"{host}: power {(on ? "on" : "off")}: {ex.Message}";
                     await Task.Delay(KeepAliveMs).ConfigureAwait(false);
-                    _wledOn = null;
+                    _wledOn = -1;
+                    _darkActionDone = false;
+                    _tvOffActionDone = false;
                 }
                 catch (OperationCanceledException) { }
             });
@@ -444,7 +765,10 @@ namespace Service
             w.WriteEndArray();
             w.WriteNumber("framesSent", Interlocked.Read(ref _framesSent));
             w.WriteNumber("sendErrors", Volatile.Read(ref _failures));
-            w.WriteString("lastError", _lastError);
+            string error = _lastError;
+            if (!string.IsNullOrEmpty(_tvPowerError))
+                error = string.IsNullOrEmpty(error) ? _tvPowerError : error + "; " + _tvPowerError;
+            w.WriteString("lastError", error);
             w.WriteString("kind", "wled");
             w.WriteBoolean("searching", found == null && _finder.Scanning);
             if (found != null)

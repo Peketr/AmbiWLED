@@ -212,7 +212,7 @@ namespace Service
             // "esp32" in the outputs is the LED controller output, now a WLED controller.
             if (next.Esp32Enabled && _wled == null)
             {
-                var started = new WledOutput(_wledFinder, _lights, log);
+                var started = new WledOutput(_wledFinder, _lights, next.OnTvOff, next.OnTvBlank, log);
                 started.Start();
                 _wled = started;
             }
@@ -222,6 +222,8 @@ namespace Service
                 _wled = null;
                 Task.Run(() => old.Dispose());   // waits for its thread; not on the main thread
             }
+            else if (next.Esp32Enabled)
+                _wled.SetPowerActions(next.OnTvOff, next.OnTvBlank);
 
             var oldHyperHdr = _hyperHdr;
             if (!(next.HyperHdr.Enabled && oldHyperHdr != null && oldHyperHdr.Settings.SameAs(next.HyperHdr)))
@@ -377,7 +379,9 @@ namespace Service
             _capture?.Dispose();
             _statusPort?.Dispose();
             _hyperHdr?.Dispose();
-            _wled?.Dispose();
+            var wled = _wled;
+            _wled = null;
+            wled?.Dispose();
             _wledFinder?.Dispose();
             _discovery?.Dispose();
             base.OnTerminate();

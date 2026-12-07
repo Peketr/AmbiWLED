@@ -127,6 +127,22 @@ namespace Service
             check(WledFinder.ParseInfo("x", "{\"brand\":\"other\"}") == null && WledFinder.ParseInfo("x", "<html>") == null, "non-WLED answers are ignored");
             check(WledOutput.PowerBody(false, false) == "{\"on\":false}" && WledOutput.PowerBody(false, true) == "{\"seg\":[{\"id\":0,\"on\":false}]}"
                 && WledOutput.PowerBody(true, true) == "{\"on\":true,\"seg\":[{\"id\":0,\"on\":true}]}", "power bodies: whole strip or first segment");
+            check(WledOutput.ParseTvPowerStatus("{\"device\":{\"PowerState\":\"on\"}}") == WledOutput.TvPowerStatus.On
+                && WledOutput.ParseTvPowerStatus("{\"device\":{\"PowerState\":\"standby\"}}") == WledOutput.TvPowerStatus.Standby,
+                "TV REST power state parses on and standby");
+            bool badTvPowerState = false;
+            try { WledOutput.ParseTvPowerStatus("{\"device\":{}}"); }
+            catch (JsonException) { badTvPowerState = true; }
+            check(badTvPowerState, "TV REST power state rejects a missing PowerState");
+            var oldPower = WledOutput.ParsePowerState("{\"on\":true,\"seg\":[{\"id\":0,\"on\":false}]}");
+            check(oldPower.On && !oldPower.Segment0On
+                && WledOutput.RestoreBody(oldPower, false) == "{\"on\":true}"
+                && WledOutput.RestoreBody(oldPower, true) == "{\"on\":true,\"seg\":[{\"id\":0,\"on\":false}]}",
+                "WLED power state round-trips for the controller and segment 0");
+            bool badPowerState = false;
+            try { WledOutput.ParsePowerState("{\"on\":true,\"seg\":[]}"); }
+            catch (JsonException) { badPowerState = true; }
+            check(badPowerState, "WLED state without segment 0 is rejected");
 
             // Settings: apply, reject, round-trip.
             var ls = new LightSettings();
@@ -168,7 +184,7 @@ namespace Service
             using (var d = JsonDocument.Parse(layout)) plain.Apply(d.RootElement);
             plain.LedMode = 0;
             finder.Start(plain.WledHost);
-            using var output = new WledOutput(finder, plain, (e, d) => { });
+            using var output = new WledOutput(finder, plain, WledPowerAction.Restore, WledPowerAction.Off, (e, d) => { });
             output.Start();
             byte[] got = null;
             try { var from = new IPEndPoint(IPAddress.Any, 0); got = listener.Receive(ref from); }

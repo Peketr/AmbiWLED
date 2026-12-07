@@ -4,7 +4,9 @@
 {
   // Stream to ESP32 controllers found by UDP broadcast (this project's firmware).
   "esp32": {
-    "enabled": true
+    "enabled": true,
+    "onTvOff": "restore",     // restore WLED's state from before AmbiWLED took control
+    "onTvBlank": "off"        // turn WLED off when the output stays dark
   },
 
   // Stream to a HyperHDR server (v20+) through its FlatBuffers input.

@@ -10,8 +10,9 @@ namespace Service
     // the launcher's set-outputs command saved in the app's data directory (merged over
     // res/ambilight.json, see LoadEffective).
     enum OutputSource { Package, Saved }
+    enum WledPowerAction { Restore, Off }
 
-    // Output settings (ESP32 on/off, HyperHDR target).
+    // Output settings (WLED power actions, HyperHDR target).
     //
     //   - res/ambilight.json, bundled into the package (Load / Parse): lenient. A missing file
     //     means the defaults below — ESP32 only, the behaviour before outputs became
@@ -20,16 +21,18 @@ namespace Service
     //     strict. Anything invalid rejects the whole thing — the command answers ok:false, a
     //     bad saved file is ignored in favour of res/ambilight.json, with a warning.
     //
-    // Same keys, ranges and defaults in both. The strict form takes no unknown keys and needs
-    // every section and key except hyperhdr.priority. It holds only what set-outputs sets
-    // (esp32.enabled, hyperhdr.enabled / host / port / priority); everything else, like the
-    // HyperHDR image size, always comes from res/ambilight.json, so a newer package's values
-    // apply even after set-outputs. Saved files from older versions also carry
-    // hyperhdr.imageWidth / imageHeight: those keys are accepted and ignored.
+    // Same keys, ranges and defaults in both. The strict form accepts only known keys and needs
+    // every section and required key; the WLED power actions are optional for older launchers.
+    // It holds only what set-outputs sets; the HyperHDR image size always comes from
+    // res/ambilight.json, so a newer package's values apply even after set-outputs. Saved files
+    // from older versions also carry hyperhdr.imageWidth / imageHeight: those keys are accepted
+    // and ignored.
     // Tizen-independent, so it is unit-tested in CI.
     sealed class OutputConfig
     {
         public bool Esp32Enabled { get; private set; } = true;
+        public WledPowerAction OnTvOff { get; private set; } = WledPowerAction.Restore;
+        public WledPowerAction OnTvBlank { get; private set; } = WledPowerAction.Off;
         public HyperHdrSettings HyperHdr { get; private set; } = new HyperHdrSettings();
         public List<string> Warnings { get; } = new List<string>();
         public OutputSource Source { get; private set; } = OutputSource.Package;
@@ -53,7 +56,7 @@ namespace Service
 
         // The settings to start with: res/ambilight.json (packagePath) with the saved ones
         // (savedPath, written by Save) over it if that file exists and is valid. The saved file
-        // sets esp32.enabled and the HyperHDR target (Source = Saved); the image size always
+        // sets the WLED output settings and HyperHDR target (Source = Saved); image size always
         // comes from the package, and the package's problems with it are the warnings. A
         // saved file that can't be read or is invalid is ignored and reported as the first
         // warning; the result is then res/ambilight.json alone, with its warnings.
@@ -109,7 +112,11 @@ namespace Service
                 if (root.TryGetProperty("esp32", out var esp32))
                 {
                     if (esp32.ValueKind == JsonValueKind.Object)
+                    {
                         cfg.Esp32Enabled = GetBool(esp32, "enabled", true, "esp32", cfg.Warnings);
+                        cfg.OnTvOff = GetPowerAction(esp32, "onTvOff", cfg.OnTvOff, "esp32", cfg.Warnings);
+                        cfg.OnTvBlank = GetPowerAction(esp32, "onTvBlank", cfg.OnTvBlank, "esp32", cfg.Warnings);
+                    }
                     else
                         cfg.Warnings.Add(@"esp32 must be an object, e.g. ""esp32"": { ""enabled"": false } — ESP32 output left enabled");
                 }
@@ -121,7 +128,8 @@ namespace Service
         }
 
         // The "outputs" value of the set-outputs command (protocol/schemas/service/outputs.schema.json):
-        //   {"esp32": {"enabled": bool}, "hyperhdr": {"enabled": bool, "host": string, "port": int, "priority"?: int}}
+        //   {"esp32": {"enabled": bool, "onTvOff"?: "restore"|"off", "onTvBlank"?: "restore"|"off"},
+        //    "hyperhdr": {"enabled": bool, "host": string, "port": int, "priority"?: int}}
         // Returns null and the new settings (Source = Saved), or the errors, "; "-separated.
         // The HyperHDR image size isn't part of the command: it is kept from imageSizeOf (the
         // settings in effect), or the default without one.
@@ -148,8 +156,10 @@ namespace Service
 
                 if (Section(root, "esp32", errors, out var esp32))
                 {
-                    OnlyKeys(esp32, "esp32.", errors, "enabled");
+                    OnlyKeys(esp32, "esp32.", errors, "enabled", "onTvOff", "onTvBlank");
                     result.Esp32Enabled = StrictBool(esp32, "enabled", "esp32", errors);
+                    result.OnTvOff = StrictPowerAction(esp32, "onTvOff", result.OnTvOff, "esp32", errors);
+                    result.OnTvBlank = StrictPowerAction(esp32, "onTvBlank", result.OnTvBlank, "esp32", errors);
                 }
 
                 if (Section(root, "hyperhdr", errors, out var hyper))
@@ -191,6 +201,8 @@ namespace Service
             w.WriteStartObject();
             w.WriteStartObject("esp32");
             w.WriteBoolean("enabled", Esp32Enabled);
+            w.WriteString("onTvOff", PowerActionName(OnTvOff));
+            w.WriteString("onTvBlank", PowerActionName(OnTvBlank));
             w.WriteEndObject();
             w.WriteStartObject("hyperhdr");
             w.WriteBoolean("enabled", HyperHdr.Enabled);
@@ -208,6 +220,8 @@ namespace Service
             w.WriteString("source", Source == OutputSource.Saved ? "saved" : "package");
             w.WriteStartObject("esp32");
             w.WriteBoolean("enabled", Esp32Enabled);
+            w.WriteString("onTvOff", PowerActionName(OnTvOff));
+            w.WriteString("onTvBlank", PowerActionName(OnTvBlank));
             w.WriteEndObject();
             w.WriteStartObject("hyperhdr");
             w.WriteBoolean("enabled", HyperHdr.Enabled);
@@ -226,6 +240,33 @@ namespace Service
             warnings.Add($"{section}.{name} must be true or false");
             return fallback;
         }
+
+        private static WledPowerAction GetPowerAction(JsonElement obj, string name, WledPowerAction fallback, string section, List<string> warnings)
+        {
+            if (!obj.TryGetProperty(name, out var value)) return fallback;
+            if (value.ValueKind == JsonValueKind.String && TryPowerAction(value.GetString(), out var action)) return action;
+            warnings.Add($"{section}.{name} must be \"restore\" or \"off\"");
+            return fallback;
+        }
+
+        private static WledPowerAction StrictPowerAction(JsonElement obj, string name, WledPowerAction fallback, string section, List<string> errors)
+        {
+            if (!obj.TryGetProperty(name, out var value)) return fallback;
+            if (value.ValueKind == JsonValueKind.String && TryPowerAction(value.GetString(), out var action)) return action;
+            errors.Add($"{section}.{name} must be \"restore\" or \"off\"");
+            return fallback;
+        }
+
+        private static bool TryPowerAction(string value, out WledPowerAction action)
+        {
+            if (value == "restore") { action = WledPowerAction.Restore; return true; }
+            if (value == "off") { action = WledPowerAction.Off; return true; }
+            action = default;
+            return false;
+        }
+
+        private static string PowerActionName(WledPowerAction action) =>
+            action == WledPowerAction.Restore ? "restore" : "off";
 
         internal static int GetInt(JsonElement obj, string name, int fallback, int min, int max, string section, List<string> warnings, ref bool valid)
         {

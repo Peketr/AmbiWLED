@@ -18,8 +18,23 @@
       "additionalProperties": false,
       "required": ["enabled"],
       "properties": {
-        "enabled": { "type": "boolean", "description": "Stream to the discovered controllers." }
+        "enabled": { "type": "boolean", "description": "Stream to the discovered controllers." },
+        "onTvOff": {
+          "$ref": "#/$defs/WledPowerAction",
+          "description": "Action when the TV service terminates: restore WLED's state from before AmbiWLED took control, or turn it off.",
+          "default": "restore"
+        },
+        "onTvBlank": {
+          "$ref": "#/$defs/WledPowerAction",
+          "description": "Action when the LED output has stayed dark: restore WLED's state from before AmbiWLED took control, or turn it off.",
+          "default": "off"
+        }
       }
+    },
+    "WledPowerAction": {
+      "title": "WledPowerAction",
+      "enum": ["restore", "off"],
+      "description": "`restore`: return WLED to its state before AmbiWLED took control. `off`: switch WLED off."
     },
     "HyperHdrOutputSettings": {
       "title": "HyperHdrOutputSettings",

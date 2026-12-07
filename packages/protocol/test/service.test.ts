@@ -68,12 +68,23 @@ describe('requests', () => {
     assert.deepEqual(JSON.parse(items[2]!.value as string), fixture('service/outputs.hyperhdr-only'))
   })
 
+  it('uses the WLED power-action defaults for older callers', () => {
+    const outputs = buildSetOutputsRequest({
+      esp32: { enabled: true } as ServiceOutputs['esp32'],
+      hyperhdr: { enabled: false, host: '', port: 19400 },
+    })
+    assert.deepEqual(JSON.parse(outputs[2]!.value as string).esp32, {
+      enabled: true, onTvOff: 'restore', onTvBlank: 'off',
+    })
+  })
+
   it('rejects what is not ServiceOutputs at all', () => {
     const good = fixture<ServiceOutputs>('service/outputs')
     const bad: unknown[] = [
       null,
       {},
       { ...good, esp32: { enabled: 'yes' } },
+      { ...good, esp32: { ...good.esp32, onTvBlank: 'keep' } },
       { ...good, hyperhdr: { ...good.hyperhdr, host: undefined } },
       { ...good, hyperhdr: { ...good.hyperhdr, port: '19400' } },
       { ...good, hyperhdr: { ...good.hyperhdr, priority: null } },
@@ -194,6 +205,7 @@ describe('parseServiceStatus', () => {
     ['an unknown outputs.source', (s) => { s.outputs.source = 'cloud' }],
     ['outputs.hyperhdr without priority', (s) => { delete s.outputs.hyperhdr.priority }],
     ['outputs.esp32 that is not an object', (s) => { s.outputs.esp32 = true }],
+    ['unknown WLED power action', (s) => { s.outputs.esp32.onTvOff = 'keep' }],
     ['an unknown captureSettings.source', (s) => { s.captureSettings.source = 'guess' }],
     ['captureSettings without defaultDelayMs', (s) => { delete s.captureSettings.defaultDelayMs }],
     ['a captureSettings.model that is not a string', (s) => { s.captureSettings.model = 42 }],
