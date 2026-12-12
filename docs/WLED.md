@@ -47,9 +47,16 @@ flowchart LR
   has stayed dark for 1.5 s. A confirmed `standby` applies the configured **TV Off** action instead,
   even if capture stopping also makes the output dark. If the endpoint is unavailable or its state
   is stale, Blank is not inferred from darkness alone; the error is reported in service status.
-- Restore uses the controller and segment-0 power states captured before AmbiWLED first changed
-  them. Service termination is not treated as a TV-off signal. The TV can suspend service execution
-  around standby, so confirm the timing on the target TV.
+- When the TV first reports `on` after standby (or when the service starts while already on), the
+  service reads and saves the WLED controller and segment-0 power states before changing WLED.
+  The saved state is used when the TV next changes from `on` to `standby`; it is captured again
+  for the next on-cycle. Service termination is not treated as a TV-off signal. The TV can suspend
+  service execution around standby, so confirm the timing on the target TV.
+- On standby, the last DDP frame fades linearly to black over about two seconds; streaming then
+  stops and resumes with a fresh frame when the TV wakes. If the selected action restores a
+  previously-on controller (or segment 0), WLED receives an off command followed by the restore/on
+  command after the fade. The same restore sequence applies when the TV goes blank and **When TV
+  goes blank** is set to **Restore previous state**.
 - The service status keeps the `esp32` key for the controller output (now `"kind": "wled"`), so
   older tooling still reads it.
 

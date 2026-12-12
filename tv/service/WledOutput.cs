@@ -40,6 +40,7 @@ namespace Service
         private const int DarkSettledMs = 1500;      // fully dark this long: switch WLED off
         private const int TvPowerPollMs = 1000;
         private const int TvPowerStateMaxAgeMs = 3000;
+        private const int TvOffActionDelayMs = 500;
 
         private readonly WledFinder _finder;
         private readonly Action<string, string> _log;
@@ -79,7 +80,15 @@ namespace Service
         private volatile string _powerStateHost;
         private volatile WledPowerState _previousPowerState;
         private int _powerStateReadInProgress;
+        private int _powerStateGeneration;
         private long _nextPowerStateRead;
+        private volatile bool _needsPowerStateSnapshot;
+        private bool _tvOffActionPending;
+        private volatile bool _wledPowerCycleInProgress;
+        private int _lastHandledTvPowerState = (int)TvPowerStatus.Unknown;
+        private long _tvStandbySince = -1;
+        private byte[] _standbyFadeFrom;
+        private bool _tvStandbyFadeComplete;
         private volatile int _tvPowerState = (int)TvPowerStatus.Unknown;
         private long _tvPowerStateAt = -1;
         private volatile string _tvPowerError;
@@ -245,6 +254,35 @@ namespace Service
             }
 
             ReadTvPowerState(now);
+            int tvPowerState = CurrentTvPowerState(now);
+            if (tvPowerState != (int)TvPowerStatus.Unknown && tvPowerState != _lastHandledTvPowerState)
+            {
+                int previousTvPowerState = _lastHandledTvPowerState;
+                _lastHandledTvPowerState = tvPowerState;
+                _tvStandbySince = tvPowerState == (int)TvPowerStatus.Standby ? now : -1;
+                _standbyFadeFrom = null;
+                _tvStandbyFadeComplete = false;
+                _darkSince = -1;
+                _darkActionDone = false;
+                if (ShouldCaptureWledPowerState(
+                    (TvPowerStatus)previousTvPowerState, (TvPowerStatus)tvPowerState))
+                {
+                    Interlocked.Increment(ref _powerStateGeneration);
+                    _previousPowerState = null;
+                    _powerStateHost = null;
+                    _nextPowerStateRead = 0;
+                    _needsPowerStateSnapshot = true;
+                    _tvOffActionPending = false;
+                    _tvOffActionDone = false;
+                }
+                else
+                {
+                    _tvOffActionPending = ShouldApplyTvOffAction(
+                        (TvPowerStatus)previousTvPowerState, (TvPowerStatus)tvPowerState);
+                    _tvOffActionDone = false;
+                }
+            }
+
             if (host == null) return;
             if (host != _sentTo)
             {
@@ -253,12 +291,14 @@ namespace Service
                 _sent = Array.Empty<byte>();
                 _powerStateHost = null;
                 _previousPowerState = null;
+                Interlocked.Increment(ref _powerStateGeneration);
                 _nextPowerStateRead = 0;
                 _darkActionDone = false;
                 _tvOffActionDone = false;
+                _tvOffActionPending = false;
+                _needsPowerStateSnapshot = tvPowerState == (int)TvPowerStatus.On;
                 _havePowerScope = false;
             }
-            ReadPreviousPowerState(host, now);
             if (!_havePowerScope || _lastFirstSegment != s.WledFirstSegment)
             {
                 if (_havePowerScope)
@@ -269,20 +309,35 @@ namespace Service
                 _lastFirstSegment = s.WledFirstSegment;
                 _havePowerScope = true;
             }
+            if (_needsPowerStateSnapshot || _tvOffActionPending)
+                ReadPreviousPowerState(host, now);
 
             // The setting only changes what is switched on and off: the controller or segment 0.
             bool firstSeg = s.WledFirstSegment;
-            int tvPowerState = CurrentTvPowerState(now);
-            if (tvPowerState == (int)TvPowerStatus.Standby)
+            bool tvInStandby = tvPowerState == (int)TvPowerStatus.Standby
+                || tvPowerState == (int)TvPowerStatus.Unknown
+                    && _lastHandledTvPowerState == (int)TvPowerStatus.Standby;
+            if (tvInStandby)
             {
                 _darkSince = -1;
                 _darkActionDone = false;
-                if (!_tvOffActionDone)
+                if (_wledPowerCycleInProgress) return;
+                if (!_tvStandbyFadeComplete)
+                {
+                    if (_standbyFadeFrom == null) _standbyFadeFrom = (byte[])_out.Clone();
+                    long elapsed = Math.Max(0, now - _tvStandbySince);
+                    ApplyStandbyFade(_out, _standbyFadeFrom, elapsed);
+                    Send(host, n, now);
+                    _sent = Array.Empty<byte>();
+                    if (ShouldContinueStandbyFade(_tvStandbySince, now)) return;
+                    _tvStandbyFadeComplete = true;
+                }
+                if (_tvOffActionPending && !_tvOffActionDone)
                     _tvOffActionDone = ApplyPowerAction(host, _onTvOff, firstSeg);
                 return;
             }
+            if (_wledPowerCycleInProgress) return;
 
-            _tvOffActionDone = false;
             // Only a confirmed-awake TV can trigger Blank. Unknown/stale power state must not
             // turn a standby transition into a blank action.
             if (dark)
@@ -303,6 +358,7 @@ namespace Service
                     {
                         Send(host, n, now, force: true);
                         _darkActionDone = ApplyPowerAction(host, _onTvBlank, firstSeg);
+                        _sent = Array.Empty<byte>();
                     }
                 }
                 return;
@@ -437,6 +493,26 @@ namespace Service
             On = 1
         }
 
+        public static bool ShouldCaptureWledPowerState(TvPowerStatus previous, TvPowerStatus current) =>
+            current == TvPowerStatus.On && previous != TvPowerStatus.On;
+
+        public static bool ShouldApplyTvOffAction(TvPowerStatus previous, TvPowerStatus current) =>
+            previous == TvPowerStatus.On && current == TvPowerStatus.Standby;
+
+        internal static bool ShouldContinueStandbyFade(long standbySince, long now) =>
+            standbySince >= 0 && now - standbySince < TvOffActionDelayMs;
+
+        internal static void ApplyStandbyFade(byte[] output, byte[] start, long elapsed)
+        {
+            double remaining = Math.Max(0, TvOffActionDelayMs - Math.Max(0, elapsed))
+                / (double)TvOffActionDelayMs;
+            for (int i = 0; i < output.Length; i++)
+                output[i] = i < start.Length ? (byte)(start[i] * remaining + 0.5) : (byte)0;
+        }
+
+        internal static bool ShouldCycleWledPowerForRestore(WledPowerAction action, WledPowerState state, bool firstSegment) =>
+            action == WledPowerAction.Restore && (firstSegment ? state.On && state.Segment0On : state.On);
+
         private sealed class TvPowerReadResult
         {
             public readonly TvPowerStatus State;
@@ -471,6 +547,7 @@ namespace Service
             if (_powerStateHost == host || now < _nextPowerStateRead
                 || Interlocked.CompareExchange(ref _powerStateReadInProgress, 1, 0) != 0) return;
             _nextPowerStateRead = now + KeepAliveMs * 5;
+            int generation = Interlocked.CompareExchange(ref _powerStateGeneration, 0, 0);
             Task.Run(async () =>
             {
                 try
@@ -479,10 +556,11 @@ namespace Service
                     if (!res.IsSuccessStatusCode) throw new HttpRequestException($"HTTP {(int)res.StatusCode}");
                     string json = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
                     var state = ParsePowerState(json);
-                    if (host != _sentTo) return;
+                    if (host != _sentTo || generation != Interlocked.CompareExchange(ref _powerStateGeneration, 0, 0)) return;
                     _previousPowerState = state;
                     _powerStateHost = host;
                     _wledOn = (_settings.WledFirstSegment ? state.On && state.Segment0On : state.On) ? 1 : 0;
+                    _needsPowerStateSnapshot = false;
                     _lastError = null;
                 }
                 catch (Exception ex) when (!(ex is OperationCanceledException))
@@ -506,8 +584,38 @@ namespace Service
                 if (_wledOn != 0) SetWledOn(host, false, firstSegment);
                 return true;
             }
+            if (ShouldCycleWledPowerForRestore(action, previousState, firstSegment))
+            {
+                CycleWledPowerAfterRealtimeStop(host, previousState, firstSegment);
+                return true;
+            }
             SetWledState(host, previousState, firstSegment);
             return true;
+        }
+
+        private void CycleWledPowerAfterRealtimeStop(string host, WledPowerState state, bool firstSegment)
+        {
+            _wledOn = 1;
+            _wledPowerCycleInProgress = true;
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await PostPowerBodyAsync(host, PowerBody(false, firstSegment)).ConfigureAwait(false);
+                    await PostPowerBodyAsync(host, RestoreBody(state, firstSegment)).ConfigureAwait(false);
+                    _lastError = null;
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException))
+                {
+                    _lastError = $"{host}: power cycle: {ex.Message}";
+                    await Task.Delay(KeepAliveMs).ConfigureAwait(false);
+                    _wledOn = -1;
+                    _darkActionDone = false;
+                    _tvOffActionDone = false;
+                }
+                catch (OperationCanceledException) { }
+                finally { _wledPowerCycleInProgress = false; }
+            });
         }
 
         private void ApplyFrame(EdgeFrame frame, LightSettings s, long now)
@@ -736,9 +844,7 @@ namespace Service
             {
                 try
                 {
-                    using var content = new StringContent(body, Encoding.UTF8, "application/json");
-                    using var res = await _http.PostAsync($"http://{host}/json/state", content, _stop.Token).ConfigureAwait(false);
-                    if (!res.IsSuccessStatusCode) throw new HttpRequestException($"HTTP {(int)res.StatusCode}");
+                    await PostPowerBodyAsync(host, body).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!(ex is OperationCanceledException))
                 {
@@ -750,6 +856,13 @@ namespace Service
                 }
                 catch (OperationCanceledException) { }
             });
+        }
+
+        private async Task PostPowerBodyAsync(string host, string body)
+        {
+            using var content = new StringContent(body, Encoding.UTF8, "application/json");
+            using var res = await _http.PostAsync($"http://{host}/json/state", content, _stop.Token).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode) throw new HttpRequestException($"HTTP {(int)res.StatusCode}");
         }
 
         // ------------------------------------------------------------------ status

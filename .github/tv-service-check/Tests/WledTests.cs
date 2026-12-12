@@ -130,6 +130,25 @@ namespace Service
             check(WledOutput.ParseTvPowerStatus("{\"device\":{\"PowerState\":\"on\"}}") == WledOutput.TvPowerStatus.On
                 && WledOutput.ParseTvPowerStatus("{\"device\":{\"PowerState\":\"standby\"}}") == WledOutput.TvPowerStatus.Standby,
                 "TV REST power state parses on and standby");
+            check(WledOutput.ShouldCaptureWledPowerState(WledOutput.TvPowerStatus.Standby, WledOutput.TvPowerStatus.On)
+                && WledOutput.ShouldCaptureWledPowerState(WledOutput.TvPowerStatus.Unknown, WledOutput.TvPowerStatus.On)
+                && !WledOutput.ShouldCaptureWledPowerState(WledOutput.TvPowerStatus.On, WledOutput.TvPowerStatus.On),
+                "WLED state is captured on standby-to-on and initial on");
+            check(WledOutput.ShouldApplyTvOffAction(WledOutput.TvPowerStatus.On, WledOutput.TvPowerStatus.Standby)
+                && !WledOutput.ShouldApplyTvOffAction(WledOutput.TvPowerStatus.Unknown, WledOutput.TvPowerStatus.Standby)
+                && !WledOutput.ShouldApplyTvOffAction(WledOutput.TvPowerStatus.Standby, WledOutput.TvPowerStatus.Standby),
+                "TV-off action runs only on on-to-standby");
+            check(WledOutput.ShouldContinueStandbyFade(1000, 2999)
+                && !WledOutput.ShouldContinueStandbyFade(1000, 3000)
+                && !WledOutput.ShouldContinueStandbyFade(-1, 1500),
+                "standby fade lasts two seconds after standby");
+            var fade = new byte[] { 255, 100, 0 };
+            WledOutput.ApplyStandbyFade(fade, new byte[] { 255, 100, 0 }, 1000);
+            check(fade[0] == 128 && fade[1] == 50 && fade[2] == 0,
+                "standby fade reaches half brightness at one second");
+            WledOutput.ApplyStandbyFade(fade, new byte[] { 255, 100, 0 }, 2000);
+            check(fade[0] == 0 && fade[1] == 0 && fade[2] == 0,
+                "standby fade reaches black at two seconds");
             bool badTvPowerState = false;
             try { WledOutput.ParseTvPowerStatus("{\"device\":{}}"); }
             catch (JsonException) { badTvPowerState = true; }
@@ -139,6 +158,12 @@ namespace Service
                 && WledOutput.RestoreBody(oldPower, false) == "{\"on\":true}"
                 && WledOutput.RestoreBody(oldPower, true) == "{\"on\":true,\"seg\":[{\"id\":0,\"on\":false}]}",
                 "WLED power state round-trips for the controller and segment 0");
+            var onPower = WledOutput.ParsePowerState("{\"on\":true,\"seg\":[{\"id\":0,\"on\":true}]}");
+            check(WledOutput.ShouldCycleWledPowerForRestore(WledPowerAction.Restore, onPower, false)
+                && WledOutput.ShouldCycleWledPowerForRestore(WledPowerAction.Restore, onPower, true)
+                && !WledOutput.ShouldCycleWledPowerForRestore(WledPowerAction.Restore, oldPower, true)
+                && !WledOutput.ShouldCycleWledPowerForRestore(WledPowerAction.Off, onPower, false),
+                "WLED power cycle only restores an on controller or segment");
             bool badPowerState = false;
             try { WledOutput.ParsePowerState("{\"on\":true,\"seg\":[]}"); }
             catch (JsonException) { badPowerState = true; }
